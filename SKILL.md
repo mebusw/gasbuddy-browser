@@ -1,19 +1,20 @@
 ---
 name: gasbuddy-browser
-description: Use Playwright (Node.js) to fetch GasBuddy fuel prices for a target city/area (especially Toronto/North York), set fuel type (e.g., Regular 87), and return top station prices. Trigger when users ask to check gas prices on GasBuddy, compare stations, or automate GasBuddy search/sort/filter steps.
+description: Use Playwright via Bash `exec` tool (not the built-in browser tool) to fetch GasBuddy fuel prices for a target city/area (especially Toronto/North York), and return top station prices. Trigger when users ask to check gas prices on GasBuddy, compare stations, or automate GasBuddy search/sort/filter steps.
 ---
 
 # GasBuddy Browser Skill
 
 > **⚠️ Important: Use Playwright via `exec` tool, NOT the built-in `browser` tool.**
-> The built-in OpenClaw Edge CDP browser cannot reliably wait out Cloudflare's time-based challenge. Direct Playwright via `exec` tool can navigate to the city URL and wait for the challenge to auto-resolve (~10-20 seconds).
+> The built-in OpenClaw Edge CDP browser cannot reliably wait out Cloudflare's time-based challenge. Direct Playwright via Node.js can navigate to the city URL and wait for the challenge to auto-resolve.
 
 ## Quick Workflow
 
-1. Navigate directly to the city gas price URL (e.g., `https://www.gasbuddy.com/gasprices/ontario/north-york`)
+1. Navigate directly to the city gas price URL (North York as default, e.g. `https://www.gasbuddy.com/gasprices/ontario/north-york`)
 2. **Wait for Cloudflare challenge to clear** — title will change from "Just a moment..." to "Best Gas Prices & Local Gas Stations in..."
-3. Extract station data from the rendered page
-4. Return top 5 cheapest stations
+3. Scroll incrementally to load all station cards
+4. Extract station data using `[class*="stationListItem"]` selector and price regex
+5. Return top 5 cheapest stations
 
 ## Playwright Script Template
 
@@ -29,43 +30,59 @@ const { chromium } = require('playwright');
   });
   const page = await browser.newPage();
 
-  // Navigate to city page
   await page.goto('https://www.gasbuddy.com/gasprices/ontario/north-york', {
     timeout: 60000,
     waitUntil: 'networkidle'
   });
 
-  // Wait for Cloudflare to clear (title becomes normal)
+  // Wait for Cloudflare to clear — check title changes away from challenge page
   let attempts = 0;
-  while (attempts < 8) {
+  while (attempts < 20) {
     const title = await page.title();
-    if (!title.includes('Just a moment') && !title.includes('Cloudflare')) break;
-    await page.waitForTimeout(2000);
+    if (!title.includes('Just a moment') && !title.includes('Cloudflare') && title.includes('Gas Prices')) break;
+    await page.waitForTimeout(3000);
     attempts++;
   }
 
-  // Optionally scroll to load all stations
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(1000);
+  // Scroll incrementally to trigger lazy loading of all station cards
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForTimeout(500);
+  for (let i = 0; i < 8; i++) {
+    await page.evaluate(() => window.scrollBy(0, 600));
+    await page.waitForTimeout(400);
+  }
+  await page.waitForTimeout(2000);
 
-  // Extract station data
+  // Extract station data using the actual CSS class and price format
   const stations = await page.evaluate(() => {
-    const items = document.querySelectorAll('[class*="stationListItem"]');
-    return Array.from(items).map(item => {
-      const text = item.innerText;
+    const cards = document.querySelectorAll('[class*="stationListItem"]');
+    return Array.from(cards).map(card => {
+      const text = card.innerText;
       const lines = text.split('\n').map(l => l.trim()).filter(l => l);
+
+      // Price format is "XXX.X¢" (one decimal, e.g. "167.9¢")
+      const priceMatch = text.match(/(\d+\.\d+)\s*¢/);
+      const price = priceMatch ? priceMatch[1] : null; // e.g. "167.9"
+
+      // Brand is first non-empty line
       const brand = lines[0] || '';
-      const price = lines.find(l => /^\d{3}$/.test(l)) || '';
+
+      // Address is a line starting with digit followed by letters
       const address = lines.find(l => /^\d+\s+[A-Za-z]/.test(l)) || '';
+
       return { brand, price, address };
-    }).filter(s => s.brand && s.price);
+    }).filter(s => s.price && s.address);
   });
 
-  console.log('Stations found:', stations.length);
-  stations.slice(0, 10).forEach((s, i) => {
-    const cents = parseInt(s.price);
-    const dollarPerLiter = (cents / 100).toFixed(2);
-    console.log(`${i+1}. ${s.brand} — $${dollarPerLiter}/L (${s.price}¢) — ${s.address}`);
+  // Sort by price ascending
+  stations.sort((a, b) => parseFloat(a.price) - parseFloat(b.price));
+
+  const date = new Date().toLocaleDateString('en-CA', { year: 'numeric', month: 'short', day: 'numeric' });
+  console.log(`\n🔥 North York Gas Prices (Regular 87) — ${date}`);
+  console.log('='.repeat(55));
+  stations.slice(0, 8).forEach((s, i) => {
+    const p = parseFloat(s.price);
+    console.log(`${i+1}. ${s.brand} — $${(p/100).toFixed(3)}/L (${p}¢) — ${s.address}`);
   });
 
   await browser.close();
@@ -77,11 +94,29 @@ const { chromium } = require('playwright');
 The key insight is **time-based waiting**:
 
 - Cloudflare's managed challenge is **time-based** — it auto-resolves after a few seconds for any IP
-- `navigator.webdriver=true` is **not** a blocking factor — Cloudflare passes Playwright browsers regardless
+- `navigator.webdriver=true` is **not** a blocking factor — Cloudflare passes Playwright browsers
 - `--disable-blink-features=AutomationControlled` and custom UA are **not required**
-- **Wait for title to change** from `"Just a moment..."` to the actual page title
+- **Wait for title to include "Gas Prices"** — that signals challenge is cleared
 - Typical total time: **10-20 seconds**
 - Do NOT try to click through the challenge — just wait
+
+## Critical Corrections from Experience
+
+### Price Format is "XXX.X¢" (one decimal), NOT "XXX"
+- Actual page format: `167.9¢` (means $1.679/L)
+- The old regex `/^\d{3}$/` for 3-digit prices was **wrong**
+- Correct approach: use `/(\d+\.\d+)\s*¢/` to match `167.9¢`
+
+### Scrolling is Required to Load All Cards
+- GasBuddy uses **lazy loading** — station cards only render as you scroll
+- `scrollTo(0, document.body.scrollHeight)` once is **not enough**
+- Must scroll **incrementally**: `scrollBy(0, 600)` multiple times with 400ms waits
+- Without scrolling, only 1-3 stations appear; after scrolling 8+ times, 10+ stations appear
+
+### Brand Extraction Can Be Noisy
+- Brand line (`lines[0]`) may be the main brand (e.g., "Esso") but sub-brands get lost
+- The station name on the page is often "Esso & Circle K" — the "Circle K" part may not appear
+- Brand extraction is good enough for the primary brand; don't over-engineer it
 
 ## Practical Fallbacks
 
@@ -96,47 +131,46 @@ GasBuddy home search is unreliable in automation. Always use direct city URL.
 - Scarborough: `https://www.gasbuddy.com/gasprices/ontario/scarborough`
 - Vaughan: `https://www.gasbuddy.com/gasprices/ontario/vaughan`
 
-## Data Extraction
+## Data Extraction Details
 
-Price is in **cents per liter** (3 digits, e.g., `156` = $1.56/L).
+**Price format:** `XXX.X¢` (one decimal, cents per liter, e.g. `167.9¢` = $1.679/L)
+- Use regex `/(\d+\.\d+)\s*¢/` to extract — do NOT use integer regex
 
-CSS class for station cards: `[class*="stationListItem"]`
+**CSS class for station cards:** `[class*="stationListItem"]`
 
-Lines within each card:
-- Line 0: Brand name (e.g., "Esso", "Shell")
-- Line 1: Price in cents (3 digits)
-- Line 2: Street address
-- Subsequent lines: amenities, reviews, etc.
+**Lines within each card (after text split by newline):**
+- Line 0: Brand name (e.g., "Esso")
+- Price: matched via regex `/\d+\.\d+\s*¢/` anywhere in the text
+- Address: line starting with digit followed by letters (e.g., "6000 Dufferin St")
 
 ## Filtering and Sorting
 
-- Default is **price ascending** (cheapest first)
+- Default is **price ascending** (cheapest first) — verify first 3 prices are non-decreasing
 - Default fuel type shown: **Regular (87)**
-- City pages typically already sorted; verify first 3 prices are non-decreasing
-- Open now / payment / brand filters require UI interaction and are hard to automate — state limitation if requested but not available
+- Open now / payment / brand filters require UI interaction — state as unavailable if requested
 
 ## Output Template
 
 ```
 🔥 {City} Gas Prices (Regular 87) — {Date}
 ========================================
-1. Brand — $X.XX/L (XXX¢) — Address
-2. Brand — $X.XX/L (XXX¢) — Address
+1. Brand — $X.XXX/L (XXX.X¢) — Address
+2. Brand — $X.XXX/L (XXX.X¢) — Address
 ...
 ```
 
 ## Known Pitfalls
 
-- **Don't use the OpenClaw built-in `browser` tool** — it gets blocked every time by Cloudflare (Edge CDP from data-center IP triggers challenge every time)
-- **Don't try to click through Cloudflare** — just wait for auto-resolution
-- **Cookie banners** are automatically handled by the page; no need to dismiss manually
+- **Don't use the OpenClaw built-in `browser` tool** — it gets blocked every time by Cloudflare
+- **Don't use integer regex for price** (`/^\d{3}$/`) — prices have one decimal: `167.9¢`
+- **Don't skip incremental scrolling** — lazy loading means you miss most stations without it
+- **Cookie banners** are automatically handled; no need to dismiss manually
 - **Location search on homepage** is unreliable — always use direct city URL
 - **Price units** are cents/liter (CAD), not dollars/gallon
-- Expected total wait time: **10-20 seconds** per city page
 
 ## Success Criteria
 
 - Page title changes from "Just a moment..." to "Best Gas Prices & Local Gas Stations in..."
-- At least 5 station cards extracted with brand, price, and address
-- Prices formatted as CAD/L (e.g., $1.56/L)
+- At least 8 station cards extracted with brand, price, and address after scrolling
+- Prices formatted as CAD/L (e.g., $1.679/L)
 - Script completes within 60 seconds timeout
