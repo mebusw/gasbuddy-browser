@@ -54,7 +54,8 @@ const { chromium } = require('playwright');
   await page.waitForTimeout(2000);
 
   // Extract station data using the actual CSS class and price format
-  const stations = await page.evaluate(() => {
+  // If prices show "- - -" (unavailable), we retry with a page refresh
+  let stations = await page.evaluate(() => {
     const cards = document.querySelectorAll('[class*="stationListItem"]');
     return Array.from(cards).map(card => {
       const text = card.innerText;
@@ -64,15 +65,43 @@ const { chromium } = require('playwright');
       const priceMatch = text.match(/(\d+\.\d+)\s*¢/);
       const price = priceMatch ? priceMatch[1] : null; // e.g. "167.9"
 
+      // Check for "- - -" placeholder indicating unavailable price
+      const hasDashPrice = text.includes('- - -') || text.includes('— — —');
+
       // Brand is first non-empty line
       const brand = lines[0] || '';
 
       // Address is a line starting with digit followed by letters
       const address = lines.find(l => /^\d+\s+[A-Za-z]/.test(l)) || '';
 
-      return { brand, price, address };
+      return { brand, price, address, hasDashPrice };
     }).filter(s => s.price && s.address);
   });
+
+  // If prices show "- - -" (all have hasDashPrice or price is null), refresh and retry
+  const hasValidPrices = stations.length > 0 && stations.some(s => s.price && !s.hasDashPrice);
+  if (!hasValidPrices) {
+    console.log('Prices not loaded (showing "- - -"), refreshing...');
+    await page.reload({ timeout: 30000, waitUntil: 'networkidle' });
+    await page.waitForTimeout(3000);
+    // Re-scroll after reload
+    for (let i = 0; i < 5; i++) {
+      await page.evaluate(() => window.scrollBy(0, 600));
+      await page.waitForTimeout(400);
+    }
+    stations = await page.evaluate(() => {
+      const cards = document.querySelectorAll('[class*="stationListItem"]');
+      return Array.from(cards).map(card => {
+        const text = card.innerText;
+        const lines = text.split('\n').map(l => l.trim()).filter(l => l);
+        const priceMatch = text.match(/(\d+\.\d+)\s*¢/);
+        const price = priceMatch ? priceMatch[1] : null;
+        const brand = lines[0] || '';
+        const address = lines.find(l => /^\d+\s+[A-Za-z]/.test(l)) || '';
+        return { brand, price, address };
+      }).filter(s => s.price && s.address);
+    });
+  }
 
   // Sort by price ascending
   stations.sort((a, b) => parseFloat(a.price) - parseFloat(b.price));
